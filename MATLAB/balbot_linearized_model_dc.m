@@ -125,18 +125,33 @@ fprintf('Back-EMF damping (total): %.4f N m s/rad\n', 2*Ng^2*Kt*Kb/Rm);
 A = balbot_dc_A(p);
 B = balbot_dc_B(p);
 
-% State-space model
-C = [1 0 0 0; 0 0 0 1]; % output = [phi; dtheta]  (encoder + gyro)
-D = zeros(2,1);
+% State-space model, x = [phi; theta; dphi; dtheta]
+% Outputs are the RAW sensor measurements (what the Python estimator gets):
+%   y1 = psi    = phi - theta   wheel encoders (angle RELATIVE to the body)
+%   y2 = theta                  accelerometer gravity-vector pitch
+%   y3 = dtheta                 gyro pitch rate
+C = [1 -1 0 0;
+     0  1 0 0;
+     0  0 0 1];
+D = zeros(3,1);
 sys = ss(A, B, C, D);
 
 eig(A)          % should show one unstable pole (inverted pendulum)
 rank(ctrb(A,B)) % should be 4 if controllable
 rank(obsv(A,C)) % should be 4 if observable
 
+% Controller Design
 poles = [-5.1; -5.2; -25.1; -25.2]; % desired closed-loop poles
 K = place(A, B, poles)              % state feedback gain, u = -K x is VOLTAGE
 
+% Observer Design (continuous-time Luenberger observer)
+%   dxhat = A*xhat + B*u + L*(y - C*xhat)
+% Error e = x - xhat obeys de = (A - L*C) e, so place eig(A - L*C).
+% Rule of thumb: observer poles ~3-5x faster than the fastest controller
+% pole (-25). Faster = quicker convergence but more sensor noise passed through.
+obs_poles = [-80; -85; -120; -125];
+L = place(A.', C.', obs_poles).'    % 4x3 observer gain
+eig(A - L*C)                        % should match obs_poles
 
 % ===================== Simulation =====================
 x0 = [0; deg2rad(5); 0; 0];             % initial condition: 5 deg lean

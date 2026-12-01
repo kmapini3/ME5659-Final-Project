@@ -39,7 +39,7 @@
   <worldbody>
 
     <!-- Link base_link -->
-    <body name="base_link" pos="0 0 0.05" quat="1 0 0 0" childclass="pyclops">
+    <body name="base_link" pos="0 0 0.0372" quat="1 0 0 0" childclass="pyclops">
       <freejoint name="base_link_freejoint"/>
       <inertial pos="0.05 0.000122352 0.0747451" mass="1.17694"
                 fullinertia="0.00378203 0.00453442 0.00121277 0 0 -7.23671e-06"/>
@@ -93,8 +93,8 @@
 
   <sensor>
     <!-- IMU: accelerometer and gyroscope on base_link -->
-    <accelerometer name="imu_accel" site="imu_site" noise="0.00"/>
-    <gyro          name="imu_gyro"  site="imu_site" noise="0.00"/>
+    <accelerometer name="imu_accel" site="imu_site" noise="0.05"/>
+    <gyro          name="imu_gyro"  site="imu_site" noise="0.005"/>
  
     <!-- Wheel encoders -->
     <jointpos name="right_wheel_pos" joint="right_wheel" noise="0.00"/>

@@ -16,98 +16,123 @@ WHEEL_RADIUS = 0.0375   # m (7.5 cm diameter wheel)
 
 
 class PyClopsEnv():
-    def __init__(self, xml_path="./balancing_bot/scene.xml"):
+    def __init__(self, xml_path="./balancing_bot/scene_dc.xml", seed=None):
         self.model = mujoco.MjModel.from_xml_path(xml_path)
         self.data = mujoco.MjData(self.model)
+        # Populate sensor data for t=0 (otherwise it is all zeros until the first step)
+        mujoco.mj_forward(self.model, self.data)
 
         # Previous encoder state for velocity estimation
         self.prev_right_pos = 0.0
         self.prev_left_pos = 0.0
+        self.prev_right_vel = 0.0
+        self.prev_left_vel = 0.0
         self.prev_time = 0.0
-
+        
         self.prev_pitch = 0.0
 
         # Complementary filter state for pitch
         self.pitch_estimate = 0.0
-        self.alpha = 0.98  # gyro trust factor (0.95-0.99 typical)
+        self.alpha = 0.98  # gyro trust
+
+        # MuJoCo stores the XML sensor `noise` attribute in model.sensor_noise
+        # but does NOT apply it, so we add zero-mean Gaussian noise ourselves.
+        self.rng = np.random.default_rng(seed)
+
+    def read_sensor(self, name):
+        """Read a MuJoCo sensor and add Gaussian noise with std from XML config."""
+        sensor = self.data.sensor(name)
+        reading = sensor.data.copy()
+        std = self.model.sensor_noise[sensor.id]
+        if std > 0:
+            reading += self.rng.normal(0.0, std, size=reading.shape)
+        return reading
+
+    def read_encoder(self, name):
+        """Encoder angle rounded to the nearest tick (like a real quadrature encoder)."""
+        res = 2 * np.pi / TICKS_PER_REV
+        angle = self.data.sensor(name).data[0]
+        return np.round(angle / res) * res
 
     def get_imu(self):
-        """Read simulated IMU data from MuJoCo sensors."""
-        accel = self.data.sensor("imu_accel").data.copy()
-        gyro = self.data.sensor("imu_gyro").data.copy()
+        """Read simulated IMU data from MuJoCo sensors (with noise)."""
+        accel = self.read_sensor("imu_accel")
+        gyro = self.read_sensor("imu_gyro")
         return accel, gyro
 
     def get_encoders(self):
         """Read simulated wheel encoders (position only) and derive velocity."""
-        # right_pos = self.data.sensor("right_wheel_pos").data[0]
-        # left_pos = self.data.sensor("left_wheel_pos").data[0]
-        # t = self.data.time
+        # Positions from the jointpos sensors, quantized to encoder ticks
+        right_pos = self.read_encoder("right_wheel_pos")
+        left_pos = self.read_encoder("left_wheel_pos")
+        t = self.data.time
 
-        # # Derive velocity via finite difference
-        # dt = t - self.prev_time
-        # if dt > 0:
-        #     right_vel = (right_pos - self.prev_right_pos) / dt
-        #     left_vel = (left_pos - self.prev_left_pos) / dt
-        # else:
-        #     right_vel = 0.0
-        #     left_vel = 0.0
+        # Derive velocity via backward finite difference
+        dt = t - self.prev_time
+        if dt > 0:
+            right_vel = (right_pos - self.prev_right_pos) / dt
+            left_vel = (left_pos - self.prev_left_pos) / dt
+        else:
+            # First call, or called twice in one step: no new info, reuse last velocity
+            right_vel = self.prev_right_vel
+            left_vel = self.prev_left_vel
 
-        # # Update previous state
-        # self.prev_right_pos = right_pos
-        # self.prev_left_pos = left_pos
-        # self.prev_time = t
+        # Update previous state
+        self.prev_right_pos = right_pos
+        self.prev_left_pos = left_pos
+        self.prev_right_vel = right_vel
+        self.prev_left_vel = left_vel
+        self.prev_time = t
 
-        print(f"q = {self.data.qpos}")
-        print(f"dq = {self.data.qvel}")
+        return right_pos, left_pos, right_vel, left_vel
 
+    def estimate_pitch(self):
+        """Complementary filter: fuse accelerometer and gyro for pitch."""
+        accel, _ = self.get_imu()
+        # Gravity Vector-based pitch (only valid when not accelerating)
+        # Estimate will be filtered using Observer / Kalman filter
+        estimated_pitch = np.arctan2(accel[1], accel[2])
+
+        return estimated_pitch
+
+        
+
+    def get_true_state(self):
+        """Return the true state vector [x, theta, x_dot, theta_dot] from MuJoCo."""
+        # Freejoint qpos: [x, y, z, qw, qx, qy, qz]
+        quat = self.data.qpos[3:7]  # [w, x, y, z]
+        w, x, y, z = quat
+
+        # Extract pitch (rotation about x-axis) from quaternion
+        pitch = np.arctan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y))
+
+        # Pitch rate directly from freejoint qvel: [vx, vy, vz, wx, wy, wz]
+        pitch_rate = self.data.qvel[3]
+
+        # Absolute wheel angle and rate from encoders
         right_pos = self.data.qpos[-2]
         left_pos = self.data.qpos[-1]
         right_vel = self.data.qvel[-2]
         left_vel = self.data.qvel[-1]
 
-        return right_pos, left_pos, right_vel, left_vel
+        psi = (right_pos - left_pos) / 2.0
+        dpsi = (right_vel - left_vel) / 2.0
 
-    def estimate_pitch(self, accel, gyro, dt):
-        """Complementary filter: fuse accelerometer and gyro for pitch."""
-        # # Accel-based pitch (only valid when not accelerating)
-        # accel_pitch = np.arctan2(-accel[0], accel[2])
+        phi = psi + pitch
+        dphi = dpsi + pitch_rate
 
-        # # Gyro integration
-        # if dt > 0:
-        #     gyro_pitch = self.pitch_estimate + gyro[1] * dt
-        # else:
-        #     gyro_pitch = self.pitch_estimate
-
-        # # Blend: trust gyro short-term, accel long-term
-        # self.pitch_estimate = self.alpha * gyro_pitch + (1 - self.alpha) * accel_pitch
-        # return self.pitch_estimate
-
-        """Get pitch angle directly from qpos (freejoint quaternion)."""
-        # Freejoint qpos: [x, y, z, qw, qx, qy, qz]
-        quat = self.data.qpos[3:7]  # [w, x, y, z]
-        w, x, y, z = quat
- 
-        # Extract pitch (rotation about x-axis) from quaternion
-        pitch = np.arctan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y))
- 
-        # Pitch rate directly from freejoint qvel: [vx, vy, vz, wx, wy, wz]
-        # Linear part is in the world frame; angular part (wx, wy, wz) is in the body frame.
-        # Pitch is rotation about x, so the rate is wx.
-        pitch_rate = self.data.qvel[3]
- 
-        return pitch, pitch_rate
+        return np.array([phi, pitch, dphi, pitch_rate])
 
 
     def estimate_state(self):
         """Build state vector [x, theta, x_dot, theta_dot] from sensors."""
-        accel, gyro = self.get_imu()
+        _, gyro = self.get_imu()
         right_pos, left_pos, right_vel, left_vel = self.get_encoders()
 
-        print(f"RIGHT POS: {right_pos:.4f}, LEFT POS: {left_pos:.4f}")
-        dt = self.model.opt.timestep
-
-        # Pitch from complementary filter
-        theta, dtheta = self.estimate_pitch(accel, gyro, dt)
+        # Pitch from accelerometer gravity vector, pitch rate straight from gyro
+        # (rotation about the x-axis, matching qvel[3] in get_true_state)
+        theta = self.estimate_pitch()
+        dtheta = gyro[0]
 
         # Encoders measure wheel angle RELATIVE to the body (psi). The model state
         # is the ABSOLUTE wheel angle phi (x = r*phi), so phi = psi + theta.
@@ -120,8 +145,6 @@ class PyClopsEnv():
         phi = psi + theta
         dphi = dpsi + dtheta
 
-        print(f'RAW STATE: psi={psi}, dpsi={dpsi}, theta={theta}, dtheta={dtheta}')
-
         return np.array([phi, theta, dphi, dtheta])
 
     def lqr_control(self, state, x_des, K):
@@ -130,16 +153,14 @@ class PyClopsEnv():
         u = -K @ error
         return u
 
-    def apply_control(self, u, dc_motor):
-        """Send the controller output to both wheels (left joint axis is flipped).
+    def apply_control(self, u):
+        """Apply motor VOLTAGE u to both wheels (left joint axis is flipped).
 
-        dc_motor=True : u is the motor VOLTAGE, applied in full to each motor
-                        (the 2x for two motors is already inside the model).
-        dc_motor=False: u is the TOTAL wheel torque, split between the wheels.
+        The full voltage goes to each motor (the 2x for two motors is already
+        inside the model).
         """
-        per_wheel = u if dc_motor else u / 2.0
-        self.data.ctrl[0] = per_wheel
-        self.data.ctrl[1] = -per_wheel
+        self.data.ctrl[0] = u
+        self.data.ctrl[1] = -u
 
 class PIDController:
     def __init__(self, kp, ki, kd, limit=5.0):
@@ -165,6 +186,28 @@ class PIDController:
         output = self.kp * error + self.ki * self.integral + self.kd * derivative
         return np.clip(output, -self.limit, self.limit)
 
+class ObserverBasedController:
+    def __init__(self, K, L, limit=5.0):
+        self.K = K  # State feedback gain
+        self.L = L  # Observer gain
+        self.limit = limit
+        self.x_hat = np.zeros(K.shape[1])  # Estimated state
+
+    def update(self, y, u, dt):
+        """Update the observer state estimate based on the output y and input u."""
+        # Simple Euler integration for observer dynamics
+        A = np.array([[0, 1], [0, 0]])  # Placeholder for actual system A matrix
+        B = np.array([[0], [1]])         # Placeholder for actual system B matrix
+        C = np.array([[1, 0]])           # Placeholder for actual system C matrix
+
+        # Observer dynamics: x_hat_dot = A*x_hat + B*u + L*(y - C*x_hat)
+        x_hat_dot = A @ self.x_hat + B.flatten() * u + self.L.flatten() * (y - C @ self.x_hat)
+        self.x_hat += x_hat_dot * dt
+
+    def compute_control(self):
+        """Compute control input based on estimated state."""
+        u = -self.K @ self.x_hat
+        return float(np.clip(u, -self.limit, self.limit))
 
 class LinearStateFeedbackController:
     '''
@@ -182,27 +225,14 @@ class LinearStateFeedbackController:
         return float(np.clip(u, -self.limit, self.limit))
 
 
-# True : robot_dc.xml, ctrl = voltage, DC motor (back-EMF) modeled in the actuator
-# False: robot.xml,    ctrl = torque
-USE_DC_MOTOR = True
-
 if __name__ == "__main__":
-    # State for both: [phi, theta, dphi, dtheta], poles [-5.1 -5.2 -25.1 -25.2], Ia = 0.002.
+    # State: [phi, theta, dphi, dtheta], poles [-5.1 -5.2 -25.1 -25.2], Ia = 0.002.
+    # From MATLAB/balbot_linearized_model_dc.m (Ng=30, Kt=Kb=0.01, Rm=2, b=0.001)
     # Recompute K if armature or motor constants change!
-    if USE_DC_MOTOR:
-        # From MATLAB/balbot_linearized_model_dc.m (Ng=30, Kt=Kb=0.01, Rm=2, b=0.001)
-        xml_path = "./balancing_bot/scene_dc.xml"
-        K = np.array([-3.2661, -46.1537, -1.8316, -5.3276])
-        U_LIMIT = 12.6        # V, battery voltage (= actuator ctrlrange)
-        u_name, u_unit = "V", "V"
-    else:
-        # From MATLAB/balbot_linearized_model_torque.m
-        xml_path = "./balancing_bot/scene.xml"
-        K = np.array([-0.9798, -13.8461, -0.4585, -1.6893])
-        U_LIMIT = 20.0        # N m, total torque = 2 wheels x ctrlrange 10
-        u_name, u_unit = "Tau", "Nm"
+    K = np.array([-3.2661, -46.1537, -1.8316, -5.3276])
+    U_LIMIT = 12.6        # V, battery voltage (= actuator ctrlrange)
 
-    env = PyClopsEnv(xml_path)
+    env = PyClopsEnv()
     model = env.model
     data = env.data
 
@@ -212,7 +242,7 @@ if __name__ == "__main__":
     theta_des = 0.0  # Desired pitch angle
 
     logger = DataLogger(state_names=("x", "theta", "x_dot", "theta_dot"),
-                        output_names=(u_name,))
+                        output_names=("V",))
 
     # --- Main loop ---
     try:
@@ -222,26 +252,16 @@ if __name__ == "__main__":
 
             while viewer.is_running():
                 # Read sensors and compute control
-                state = env.estimate_state()
+                state = env.get_true_state()
+                est_state = env.estimate_state()
 
-                #F = env.lqr_control(state, x_des, K)
+                u = controller.compute_control(est_state)  # Control based on full state feedback
 
-                # u = controller.compute_control(state, x_des, K)
-                # data.ctrl[0] = u[0]
-                # data.ctrl[1] = u[1]
-
-                # Convert force to wheel torque
-                #tau = -F / WHEEL_RADIUS
-
-                #tau = controller.compute(theta_des - state[1], model.opt.timestep)  # Control based on pitch error only
-
-                u = controller.compute_control(state)  # Control based on full state feedback
-
-                logger.log(data.time, state, u)
+                logger.log(data.time, state, u, est_state=est_state)
 
                 if abs(u) >= U_LIMIT:
-                    print(f"{u_name} saturated at {u:.2f} {u_unit}")
-                env.apply_control(u, USE_DC_MOTOR)
+                    print(f"Voltage saturated at {u:.2f} V")
+                env.apply_control(u)
 
                 if step % print_interval == 0:
                     print(f"Time: {data.time:6.2f}  "
@@ -249,8 +269,7 @@ if __name__ == "__main__":
                         f"Theta: {state[1]:7.3f} "
                         f"x_dot: {state[2]:7.3f} "
                         f"theta_dot: {state[3]:7.3f} "
-                        f"{u_name}: {u:7.3f}")
-                        #f"U: {u[0]:7.3f} {u[1]:7.3f}")
+                        f"V: {u:7.3f}")
 
                 # Step physics ONCE
                 mujoco.mj_step(model, data)
