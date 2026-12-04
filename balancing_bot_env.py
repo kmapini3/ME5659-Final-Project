@@ -33,7 +33,7 @@ class PyClopsEnv():
 
         # Complementary filter state for pitch
         self.pitch_estimate = 0.0
-        self.alpha = 0.98  # gyro trust
+        self.alpha = 0.995  # gyro trust (time constant ~ dt*alpha/(1-alpha) = 0.4 s)
 
         # MuJoCo stores the XML sensor `noise` attribute in model.sensor_noise
         # but does NOT apply it, so we add zero-mean Gaussian noise ourselves.
@@ -88,14 +88,18 @@ class PyClopsEnv():
 
     def estimate_pitch(self):
         """Complementary filter: fuse accelerometer and gyro for pitch."""
-        accel, _ = self.get_imu()
-        # Gravity Vector-based pitch (only valid when not accelerating)
-        # Estimate will be filtered using Observer / Kalman filter
-        estimated_pitch = np.arctan2(accel[1], accel[2])
+        accel, gyro = self.get_imu()
+        dt = self.model.opt.timestep
 
-        return estimated_pitch
+        # Gravity vector-based pitch: no drift, but biased whenever the base accelerates
+        accel_pitch = np.arctan2(accel[1], accel[2])
 
-        
+        # Trust the integrated gyro short-term, pull slowly toward the accel pitch long-term.
+        # Call once per step: each call advances the filter by dt.
+        self.pitch_estimate = (self.alpha * (self.pitch_estimate + gyro[0] * dt)
+                               + (1 - self.alpha) * accel_pitch)
+
+        return self.pitch_estimate
 
     def get_true_state(self):
         """Return the true state vector [x, theta, x_dot, theta_dot] from MuJoCo."""
@@ -186,29 +190,6 @@ class PIDController:
         output = self.kp * error + self.ki * self.integral + self.kd * derivative
         return np.clip(output, -self.limit, self.limit)
 
-class ObserverBasedController:
-    def __init__(self, K, L, limit=5.0):
-        self.K = K  # State feedback gain
-        self.L = L  # Observer gain
-        self.limit = limit
-        self.x_hat = np.zeros(K.shape[1])  # Estimated state
-
-    def update(self, y, u, dt):
-        """Update the observer state estimate based on the output y and input u."""
-        # Simple Euler integration for observer dynamics
-        A = np.array([[0, 1], [0, 0]])  # Placeholder for actual system A matrix
-        B = np.array([[0], [1]])         # Placeholder for actual system B matrix
-        C = np.array([[1, 0]])           # Placeholder for actual system C matrix
-
-        # Observer dynamics: x_hat_dot = A*x_hat + B*u + L*(y - C*x_hat)
-        x_hat_dot = A @ self.x_hat + B.flatten() * u + self.L.flatten() * (y - C @ self.x_hat)
-        self.x_hat += x_hat_dot * dt
-
-    def compute_control(self):
-        """Compute control input based on estimated state."""
-        u = -self.K @ self.x_hat
-        return float(np.clip(u, -self.limit, self.limit))
-
 class LinearStateFeedbackController:
     '''
     A simple linear state feedback controller: u = -K @ (x - x_des)
@@ -224,6 +205,48 @@ class LinearStateFeedbackController:
         u = -self.K @ state
         return float(np.clip(u, -self.limit, self.limit))
 
+class ObserverBasedController(LinearStateFeedbackController):
+    """Observer-based controller using state feedback."""
+    def __init__(self, limit=5.0):
+        # From MATLAB/balbot_linearized_model_dc.m, x = [phi, theta, dphi, dtheta]
+        # Linearized model
+        self.A = np.array([[0, 0, 1, 0],
+                           [0, 0, 0, 1],
+                           [0, -22.23697978, -24.65294593, 24.65294593],
+                           [0, 72.17331295, 9.955294172, -9.955294172]])
+        self.B = np.array([0, 0, 81.27344811, -32.81965112])   # 1-D, input = voltage
+        # y = [psi (encoders), theta (accel), dtheta (gyro)]
+        self.C = np.array([[1, -1, 0, 0],
+                           [0, 1, 0, 0],
+                           [0, 0, 0, 1]])
+
+        # Controller gain, poles [-5.1 -5.2 -25.1 -25.2]
+        K = np.array([-3.26607237, -46.15369831, -1.831558973, -5.327566475])
+        super().__init__(K, limit)
+
+        # Observer gain, poles [-80 -85 -120 -125]
+        self.L = np.array([[86.23564808, 86.23564808, 9.383774289],
+                           [0, 125, 1],
+                           [78.00047253, 55.76349275, 547.7628717],
+                           [12.64368088, 84.81699383, 164.1561118]])
+
+        self.x_hat = np.zeros(self.A.shape[0])  # Estimated state
+
+    def compute_control(self, x):
+        """Update the observer state estimate based on the output y and input u."""
+        A, B, C = self.A, self.B, self.C
+
+        # Observer dynamics: x_hat_dot = A*x_hat + B*u + L*(y - C*x_hat)
+        # (Simple Euler integration)
+        y = C @ x # Output measurement
+        u = -self.K @ self.x_hat
+        u = float(np.clip(u, -self.limit, self.limit))
+        x_hat_dot = A @ self.x_hat + B * u + self.L @ (y - C @ self.x_hat)
+        self.x_hat = self.x_hat + x_hat_dot * DT
+
+        return u
+
+
 
 if __name__ == "__main__":
     # State: [phi, theta, dphi, dtheta], poles [-5.1 -5.2 -25.1 -25.2], Ia = 0.002.
@@ -236,7 +259,10 @@ if __name__ == "__main__":
     model = env.model
     data = env.data
 
-    controller = LinearStateFeedbackController(K, limit=U_LIMIT)
+    DT = model.opt.timestep  # seconds, MuJoCo simulation timestep
+
+    controller = ObserverBasedController(limit=U_LIMIT)
+    # controller = LinearStateFeedbackController(K, limit=U_LIMIT)
     # controller = PIDController(kp=20.0, ki=5, kd=2.0, limit=5.0)
 
     theta_des = 0.0  # Desired pitch angle
@@ -255,9 +281,15 @@ if __name__ == "__main__":
                 state = env.get_true_state()
                 est_state = env.estimate_state()
 
+                # Plot the observer's x_hat (the estimate u is computed from) if there is one
+                if isinstance(controller, ObserverBasedController):
+                    plotted_est = controller.x_hat.copy()
+                else:
+                    plotted_est = est_state
+
                 u = controller.compute_control(est_state)  # Control based on full state feedback
 
-                logger.log(data.time, state, u, est_state=est_state)
+                logger.log(data.time, state, u, est_state=plotted_est)
 
                 if abs(u) >= U_LIMIT:
                     print(f"Voltage saturated at {u:.2f} V")

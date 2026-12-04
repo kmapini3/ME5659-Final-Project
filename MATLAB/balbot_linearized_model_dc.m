@@ -82,8 +82,8 @@ A_sym = jacobian(dx, x);
 B_sym = jacobian(dx, u);
 
 % Evaluate at equilibrium, (zero velocity, zero input)
-A0 = simplify(subs(A_sym, [x; u], [x_eq; 0]));
-B0 = simplify(subs(B_sym, [x; u], [x_eq; 0]));
+A0 = simplify(subs(A_sym, [x; u], [x_eq; 0]))
+B0 = simplify(subs(B_sym, [x; u], [x_eq; 0]))
 
 % --- Generate numeric functions of the parameters ---
 % (different names from the torque model so they don't overwrite balbot_A/B)
@@ -130,9 +130,11 @@ B = balbot_dc_B(p);
 %   y1 = psi    = phi - theta   wheel encoders (angle RELATIVE to the body)
 %   y2 = theta                  accelerometer gravity-vector pitch
 %   y3 = dtheta                 gyro pitch rate
+
 C = [1 -1 0 0;
      0  1 0 0;
      0  0 0 1];
+
 D = zeros(3,1);
 sys = ss(A, B, C, D);
 
