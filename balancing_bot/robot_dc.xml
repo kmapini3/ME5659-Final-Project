@@ -16,7 +16,7 @@
       <!-- armature = reflected motor rotor inertia N^2*J_rotor [kg m^2], acting on the
            wheel joint (wheel angle RELATIVE to body). 0.001 is a placeholder estimate
            (J_rotor ~1e-6, ~30:1 gearbox) - replace with real motor data. -->
-      <joint frictionloss="0.1" armature="0.001"/>
+      <joint frictionloss="0.0" armature="0.001"/>
       <position kp="50" dampratio="1"/>
       <default class="visual">
         <geom type="mesh" contype="0" conaffinity="0" group="2"/>
