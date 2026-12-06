@@ -214,6 +214,7 @@ class ObserverBasedController(LinearStateFeedbackController):
                            [0, 0, 0, 1],
                            [0, -22.23697978, -24.65294593, 24.65294593],
                            [0, 72.17331295, 9.955294172, -9.955294172]])
+        
         self.B = np.array([0, 0, 81.27344811, -32.81965112])   # 1-D, input = voltage
         # y = [psi (encoders), theta (accel), dtheta (gyro)]
         self.C = np.array([[1, -1, 0, 0],

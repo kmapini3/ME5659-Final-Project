@@ -128,7 +128,7 @@ B = balbot_dc_B(p);
 % State-space model, x = [phi; theta; dphi; dtheta]
 % Outputs are the RAW sensor measurements (what the Python estimator gets):
 %   y1 = psi    = phi - theta   wheel encoders (angle RELATIVE to the body)
-%   y2 = theta                  accelerometer gravity-vector pitch
+%   y2 = theta                  complementariity filter pitch
 %   y3 = dtheta                 gyro pitch rate
 
 C = [1 -1 0 0;
@@ -153,7 +153,10 @@ K = place(A, B, poles)              % state feedback gain, u = -K x is VOLTAGE
 % pole (-25). Faster = quicker convergence but more sensor noise passed through.
 obs_poles = [-80; -85; -120; -125];
 L = place(A.', C.', obs_poles).'    % 4x3 observer gain
-eig(A - L*C)                        % should match obs_poles
+eig(A - L*C)                      % should match obs_poles
+
+% Observer-based Integral Action Controller
+
 
 % ===================== Simulation =====================
 x0 = [0; deg2rad(5); 0; 0];             % initial condition: 5 deg lean
