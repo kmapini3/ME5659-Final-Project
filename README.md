@@ -84,7 +84,7 @@ The observer uses the raw sensor outputs, `y = [psi, theta, dtheta]`:
 
 | Output | Sensor | Notes |
 |---|---|---|
-| `psi = phi - theta` | wheel encoders | quantized to 1024 ticks/rev |
+| `psi = phi - theta` | wheel encoders | quantized to 1976 ticks per wheel rev (real encoder) |
 | `theta` | accelerometer + gyro, complementary filter | `alpha = 0.995` (~0.4 s time constant) |
 | `dtheta` | gyro | |
 

@@ -128,64 +128,51 @@ B = balbot_dc_B(p);
 % State-space model, x = [phi; theta; dphi; dtheta]
 % Outputs are the RAW sensor measurements (what the Python estimator gets):
 %   y1 = psi    = phi - theta   wheel encoders (angle RELATIVE to the body)
-%   y2 = theta                  complementariity filter pitch
-%   y3 = dtheta                 gyro pitch rate
+%   y2 = theta                  complementary filter pitch
+%   y3 = dpsi   = dphi - dtheta wheel encoders (finite difference)
+%   y4 = dtheta                 gyro pitch rate
 
 C = [1 -1 0 0;
      0  1 0 0;
+     0  0 1 -1;
      0  0 0 1];
 
-D = zeros(3,1);
+D = zeros(4,1);
 sys = ss(A, B, C, D);
 
 eig(A)          % should show one unstable pole (inverted pendulum)
 rank(ctrb(A,B)) % should be 4 if controllable
 rank(obsv(A,C)) % should be 4 if observable
 
-% Controller Design
-poles = [-5.1; -5.2; -25.1; -25.2]; % desired closed-loop poles
-K = place(A, B, poles)              % state feedback gain, u = -K x is VOLTAGE
+% Convert to discrete-time system
+Ts = 0.005; % 200 Hz control loop
+sysd = c2d(sys, Ts, 'zoh'); % Zero-order hold discretization
+Ad = sysd.A;
+Bd = sysd.B;
 
-% Observer Design (continuous-time Luenberger observer)
-%   dxhat = A*xhat + B*u + L*(y - C*xhat)
-% Error e = x - xhat obeys de = (A - L*C) e, so place eig(A - L*C).
+% Controller Design
+poles = [-5.1; -5.2; -25.1; -25.2]; % desired closed-loop poles (continuous-time)
+poles_z = exp(poles * Ts) 
+
+Kc = place(A, B, poles)     % Continuous-time state feedback gain (for comparison)
+Kd = place(Ad, Bd, poles_z) % Discrete-time state feedback gain, u[k] = -Kd*xhat[k]
+abs(eig(Ad - Bd*Kd))        % all < 1
+
+% Observer Design (discrete-time Luenberger observer, predictor form)
+%   xhat[k+1] = Ad*xhat[k] + Bd*u[k] + Ld*(y[k] - C*xhat[k])
+% Error e = x - xhat obeys e[k+1] = (Ad - Ld*C) e[k], so place eig(Ad - Ld*C).
 % Rule of thumb: observer poles ~3-5x faster than the fastest controller
 % pole (-25). Faster = quicker convergence but more sensor noise passed through.
-obs_poles = [-80; -85; -120; -125];
-L = place(A.', C.', obs_poles).'    % 4x3 observer gain
-eig(A - L*C)                      % should match obs_poles
+obs_poles = [-125 -120 -85 -500];
 
-% Observer-based Integral Action Controller
+obs_poles_z = exp(obs_poles * Ts);
+Ld = place(Ad.', C.', obs_poles_z).'  % 4x4 observer gain
+abs(eig(Ad - Ld*C))                   % should match exp(obs_poles*Ts)
 
+% Continuous-time equivalent, for comparison only
+L = place(A.', C.', obs_poles).'
+eig(A - L*C)                          % should match obs_poles
 
-% ===================== Simulation =====================
-x0 = [0; deg2rad(5); 0; 0];             % initial condition: 5 deg lean
-Acl = A - B*K;
-ctrl = @(x) max(min(-K*x, Vmax), -Vmax);   % voltage-saturated state feedback
-
-t = linspace(0, 6, 2000);
-
-% Linear (unsaturated)
-[y_cl, t] = initial(ss(Acl, B, eye(4), 0), x0, t);
-u_cl = -(K*y_cl.').';
-
-% Nonlinear (with voltage saturation)
-[t_nl, x_nl] = ode45(@(t,x) balbot_dc_dynamics(x, ctrl(x), p), t, x0);
-u_nl = zeros(size(t_nl));
-for k = 1:numel(t_nl), u_nl(k) = ctrl(x_nl(k,:).'); end
-
-figure('Name','Closed loop (voltage input)');
-subplot(3,1,1)
-plot(t, rad2deg(y_cl(:,2)), t_nl, rad2deg(x_nl(:,2)), '--'); grid on
-ylabel('\theta [deg]'); legend('linear','nonlinear'); title('Closed loop, V = -Kx')
-subplot(3,1,2)
-plot(t, y_cl(:,1)*r, t_nl, x_nl(:,1)*r, '--'); grid on
-ylabel('x = r\phi [m]')
-subplot(3,1,3)
-plot(t, u_cl, t_nl, u_nl, '--'); grid on
-ylabel('V [V]'); xlabel('t [s]')
-
-fprintf('Peak voltage (nonlinear): %.2f V\n', max(abs(u_nl)));
 
 % ----------------------------------------------------------------------
 % Note on inductance: the electrical time constant L/R of a small DC motor

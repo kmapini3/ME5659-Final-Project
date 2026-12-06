@@ -11,7 +11,7 @@ from scipy.linalg import solve_discrete_are
 from data_logger import DataLogger
 
 # Encoder resolution
-TICKS_PER_REV = 1024
+TICKS_PER_REV = 1976   # counts per WHEEL revolution (real encoder)
 WHEEL_RADIUS = 0.0375   # m (7.5 cm diameter wheel)
 
 
@@ -29,11 +29,12 @@ class PyClopsEnv():
         self.prev_left_vel = 0.0
         self.prev_time = 0.0
         
-        self.prev_pitch = 0.0
-
         # Complementary filter state for pitch
         self.pitch_estimate = 0.0
-        self.alpha = 0.995  # gyro trust (time constant ~ dt*alpha/(1-alpha) = 0.4 s)
+        self.prev_pitch_time = 0.0
+        # Gyro trust. Time constant tau ~ dt*alpha/(1-alpha); alpha = tau/(tau + dt)
+        # gives tau = 0.4 s at the 5 ms control rate. Recompute if TS changes!
+        self.alpha = 0.988
 
         # MuJoCo stores the XML sensor `noise` attribute in model.sensor_noise
         # but does NOT apply it, so we add zero-mean Gaussian noise ourselves.
@@ -89,13 +90,16 @@ class PyClopsEnv():
     def estimate_pitch(self):
         """Complementary filter: fuse accelerometer and gyro for pitch."""
         accel, gyro = self.get_imu()
-        dt = self.model.opt.timestep
+        # Time since the last call (= the control period when called once per control tick)
+        t = self.data.time
+        dt = t - self.prev_pitch_time
+        self.prev_pitch_time = t
 
         # Gravity vector-based pitch: no drift, but biased whenever the base accelerates
         accel_pitch = np.arctan2(accel[1], accel[2])
 
         # Trust the integrated gyro short-term, pull slowly toward the accel pitch long-term.
-        # Call once per step: each call advances the filter by dt.
+        # Call once per control tick: each call advances the filter by dt.
         self.pitch_estimate = (self.alpha * (self.pitch_estimate + gyro[0] * dt)
                                + (1 - self.alpha) * accel_pitch)
 
@@ -206,45 +210,50 @@ class LinearStateFeedbackController:
         return float(np.clip(u, -self.limit, self.limit))
 
 class ObserverBasedController(LinearStateFeedbackController):
-    """Observer-based controller using state feedback."""
+    """Discrete-time observer-based controller (predictor-form Luenberger observer).
+
+    Call compute_control once per control period TS; hold u in between (ZOH).
+    """
+    TS = 0.005   # s, control period the matrices below were designed for
+
     def __init__(self, limit=5.0):
         # From MATLAB/balbot_linearized_model_dc.m, x = [phi, theta, dphi, dtheta]
-        # Linearized model
-        self.A = np.array([[0, 0, 1, 0],
-                           [0, 0, 0, 1],
-                           [0, -22.23697978, -24.65294593, 24.65294593],
-                           [0, 72.17331295, 9.955294172, -9.955294172]])
-        
-        self.B = np.array([0, 0, 81.27344811, -32.81965112])   # 1-D, input = voltage
-        # y = [psi (encoders), theta (accel), dtheta (gyro)]
+        # ZOH discretization of the linearized model, Ts = 0.005 s
+        self.Ad = np.array([[1, -0.0002315370088, 0.004708864987, 0.0002907302776],
+                            [0, 1.000883536, 0.0001175812836, 0.004883898807],
+                            [0, -0.0837279682, 0.8868069115, 0.1129615515],
+                            [0, 0.3498725044, 0.04572192431, 0.9551616121]])
+        self.Bd = np.array([0.0009597857562, -0.0003876306052,
+                            0.3731640279, -0.1507316186])   # 1-D, input = voltage
+
+        # y = [psi (encoders), theta (comp. filter), dpsi (encoder finite difference), dtheta (gyro)]
         self.C = np.array([[1, -1, 0, 0],
                            [0, 1, 0, 0],
+                           [0, 0, 1, -1],
                            [0, 0, 0, 1]])
 
-        # Controller gain, poles [-5.1 -5.2 -25.1 -25.2]
-        K = np.array([-3.26607237, -46.15369831, -1.831558973, -5.327566475])
+        # Controller gain, poles [-5.1 -5.2 -25.1 -25.2] mapped by z = exp(s*Ts)
+        K = np.array([-3.060517273, -44.07698474, -1.743194881, -5.084357638])
         super().__init__(K, limit)
 
-        # Observer gain, poles [-80 -85 -120 -125]
-        self.L = np.array([[86.23564808, 86.23564808, 9.383774289],
-                           [0, 125, 1],
-                           [78.00047253, 55.76349275, 547.7628717],
-                           [12.64368088, 84.81699383, 164.1561118]])
+        # Observer gain, poles [-125 -120 -85 -500] on [phi, theta, dphi, dtheta]
+        # (-500 on dtheta: trust the gyro almost directly)
+        self.Ld = np.array([[0.4647385715, 0.4645070345, 0.004708864987, 0.004999595265],
+                            [0, 0.4520719003, 0.0001175812836, 0.005001480091],
+                            [0, -0.0837279682, 0.2330371264, 0.3459986779],
+                            [0, 0.3498725044, 0.04572192431, 0.9187985377]])
 
-        self.x_hat = np.zeros(self.A.shape[0])  # Estimated state
+        self.x_hat = np.zeros(self.Ad.shape[0])  # Estimated state
 
     def compute_control(self, x):
-        """Update the observer state estimate based on the output y and input u."""
-        A, B, C = self.A, self.B, self.C
+        """One control tick: u from the current estimate, then advance the observer.
 
-        # Observer dynamics: x_hat_dot = A*x_hat + B*u + L*(y - C*x_hat)
-        # (Simple Euler integration)
-        y = C @ x # Output measurement
-        u = -self.K @ self.x_hat
-        u = float(np.clip(u, -self.limit, self.limit))
-        x_hat_dot = A @ self.x_hat + B * u + self.L @ (y - C @ self.x_hat)
-        self.x_hat = self.x_hat + x_hat_dot * DT
-
+        x_hat[k+1] = Ad*x_hat[k] + Bd*u[k] + Ld*(y[k] - C*x_hat[k])
+        """
+        y = self.C @ x  # Raw measurements [psi, theta, dpsi, dtheta]
+        u = float(np.clip(-self.K @ self.x_hat, -self.limit, self.limit))
+        self.x_hat = (self.Ad @ self.x_hat + self.Bd * u
+                      + self.Ld @ (y - self.C @ self.x_hat))
         return u
 
 
@@ -260,7 +269,11 @@ if __name__ == "__main__":
     model = env.model
     data = env.data
 
-    DT = model.opt.timestep  # seconds, MuJoCo simulation timestep
+    # Controller runs every N_CTRL physics steps and holds u in between (ZOH)
+    TS = ObserverBasedController.TS                 # s, control period
+    N_CTRL = round(TS / model.opt.timestep)         # physics steps per control tick
+    assert abs(N_CTRL * model.opt.timestep - TS) < 1e-12, \
+        "TS must be a multiple of the MuJoCo timestep"
 
     controller = ObserverBasedController(limit=U_LIMIT)
     # controller = LinearStateFeedbackController(K, limit=U_LIMIT)
@@ -275,34 +288,37 @@ if __name__ == "__main__":
     try:
         with mujoco.viewer.launch_passive(model, data) as viewer:
             step = 0
-            print_interval = 1 # int(0.1 / model.opt.timestep)
+            print_interval = 1  # in control ticks
 
             while viewer.is_running():
-                # Read sensors and compute control
-                state = env.get_true_state()
-                est_state = env.estimate_state()
+                # Sample sensors and update the control only on control ticks.
+                # (estimate_state advances the comp. filter and encoder finite
+                # difference, so it must be called once per tick, not every step.)
+                if step % N_CTRL == 0:
+                    state = env.get_true_state()
+                    est_state = env.estimate_state()
 
-                # Plot the observer's x_hat (the estimate u is computed from) if there is one
-                if isinstance(controller, ObserverBasedController):
-                    plotted_est = controller.x_hat.copy()
-                else:
-                    plotted_est = est_state
+                    # Plot the observer's x_hat (the estimate u is computed from) if there is one
+                    if isinstance(controller, ObserverBasedController):
+                        plotted_est = controller.x_hat.copy()
+                    else:
+                        plotted_est = est_state
 
-                u = controller.compute_control(est_state)  # Control based on full state feedback
+                    u = controller.compute_control(est_state)  # Control based on full state feedback
 
-                logger.log(data.time, state, u, est_state=plotted_est)
+                    logger.log(data.time, state, u, est_state=plotted_est)
 
-                if abs(u) >= U_LIMIT:
-                    print(f"Voltage saturated at {u:.2f} V")
-                env.apply_control(u)
+                    if abs(u) >= U_LIMIT:
+                        print(f"Voltage saturated at {u:.2f} V")
+                    env.apply_control(u)  # held until the next tick (ZOH)
 
-                if step % print_interval == 0:
-                    print(f"Time: {data.time:6.2f}  "
-                            f"x: {state[0]:7.3f} "
-                        f"Theta: {state[1]:7.3f} "
-                        f"x_dot: {state[2]:7.3f} "
-                        f"theta_dot: {state[3]:7.3f} "
-                        f"V: {u:7.3f}")
+                    if (step // N_CTRL) % print_interval == 0:
+                        print(f"Time: {data.time:6.2f}  "
+                              f"x: {state[0]:7.3f} "
+                              f"Theta: {state[1]:7.3f} "
+                              f"x_dot: {state[2]:7.3f} "
+                              f"theta_dot: {state[3]:7.3f} "
+                              f"V: {u:7.3f}")
 
                 # Step physics ONCE
                 mujoco.mj_step(model, data)
