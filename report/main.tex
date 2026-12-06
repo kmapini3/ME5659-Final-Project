@@ -1,0 +1,227 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb, bm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+
+\graphicspath{{figures/}}
+
+% Placeholder marker for text still to be written
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+
+\title{Pyclops: Modeling, Estimation and Control of a\\Two-Wheeled Self-Balancing Robot}
+\author{\todo{names} \\ ME 5659 Final Project}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\todo{One paragraph: the problem, the approach (Lagrangian model with DC motor
+dynamics, discrete pole placement, Luenberger observer), how it was tested
+(MuJoCo with realistic sensors), and the main results.}
+\end{abstract}
+
+% =====================================================================
+\section{Introduction}
+\todo{Motivation, the inverted-pendulum-on-wheels problem, project goals, outline
+of the report.}
+
+% =====================================================================
+\section{System Description}
+
+\subsection{Hardware}
+\todo{Chassis, motors, gearbox, battery, microcontroller. Insert a CAD render.}
+
+% \begin{figure}[h]
+%   \centering
+%   \includegraphics[width=0.5\linewidth]{robot.png}
+%   \caption{Pyclops CAD model.}
+% \end{figure}
+
+\subsection{Sensors}
+\begin{table}[h]
+  \centering
+  \begin{tabular}{lll}
+    \toprule
+    Measurement & Sensor & Notes \\
+    \midrule
+    $\psi = \phi - \theta$ & wheel encoders & 1976 counts per wheel revolution \\
+    $\dot\psi$ & wheel encoders & backward finite difference over $T_s$ \\
+    $\theta$ & accelerometer + gyro & complementary filter, $\alpha = 0.988$ \\
+    $\dot\theta$ & gyro & \\
+    \bottomrule
+  \end{tabular}
+  \caption{Sensors and the quantities they provide.}
+\end{table}
+
+% =====================================================================
+\section{Modeling}
+
+\subsection{Coordinates and parameters}
+The generalized coordinates are the absolute wheel angle $\phi$ and the body
+pitch $\theta$, with state
+\begin{equation}
+  \bm{x} = \begin{bmatrix} \phi & \theta & \dot\phi & \dot\theta \end{bmatrix}^\top .
+\end{equation}
+The encoders measure the wheel angle relative to the body, $\psi = \phi - \theta$.
+
+\begin{table}[h]
+  \centering
+  \begin{tabular}{llr}
+    \toprule
+    Symbol & Description & Value \\
+    \midrule
+    $M$     & body mass                        & 1.17694 kg \\
+    $m$     & mass of both wheels              & 0.265808 kg \\
+    $r$     & wheel radius                     & 0.0375 m \\
+    $l$     & axle to body center of mass      & 0.0747452 m \\
+    $I_b$   & body pitch inertia               & $3.78203\times10^{-3}$ kg\,m$^2$ \\
+    $I_w$   & inertia of both wheels           & $1.86896\times10^{-4}$ kg\,m$^2$ \\
+    $I_a$   & reflected rotor inertia (total)  & $2\times10^{-3}$ kg\,m$^2$ \\
+    $N_g$   & gear ratio                       & 30 \\
+    $K_t, K_b$ & torque / back-EMF constant    & 0.01 N\,m/A \\
+    $R_m$   & armature resistance              & 2 $\Omega$ \\
+    $b$     & viscous friction (both wheels)   & $10^{-3}$ N\,m\,s/rad \\
+    $V_{\max}$ & supply voltage                & 12.6 V \\
+    \bottomrule
+  \end{tabular}
+  \caption{Model parameters. Motor constants are placeholders. \todo{replace with identified values}}
+\end{table}
+
+\subsection{Energy}
+With body center of mass at $\bm{p}_b = [\,r\phi + l\sin\theta,\; l\cos\theta\,]^\top$,
+\begin{align}
+  T &= \tfrac12 m (r\dot\phi)^2 + \tfrac12 I_w \dot\phi^2
+     + \tfrac12 I_a (\dot\phi - \dot\theta)^2
+     + \tfrac12 M \dot{\bm{p}}_b^\top \dot{\bm{p}}_b + \tfrac12 I_b \dot\theta^2, \\
+  V &= M g l \cos\theta .
+\end{align}
+The motor rotor spins with the joint angle $\psi$, not the absolute wheel angle,
+so its reflected inertia $I_a$ multiplies $(\dot\phi - \dot\theta)^2$.
+\todo{Explain why lumping $I_a$ into $I_w$ gives the wrong coupling term.}
+
+\subsection{DC motor}
+Neglecting inductance, the total torque of both motors at the wheels is
+\begin{equation}
+  \tau = \frac{2 N_g K_t}{R_m} V
+       - \left( \frac{2 N_g^2 K_t K_b}{R_m} + b \right) \dot\psi ,
+\end{equation}
+acting $+\tau$ on the wheels and $-\tau$ on the body.
+
+\subsection{Equations of motion and linearization}
+Lagrange's equations give
+\begin{equation}
+  D(\bm{q})\ddot{\bm{q}} + C(\bm{q},\dot{\bm{q}})\dot{\bm{q}} + G(\bm{q})
+  = \begin{bmatrix} 1 \\ -1 \end{bmatrix} \tau .
+\end{equation}
+Linearizing about the upright equilibrium $\bm{x} = \bm{0}$, $V = 0$ gives
+$\dot{\bm{x}} = A\bm{x} + BV$ with
+\begin{equation}
+  A = \begin{bmatrix}
+    0 & 0 & 1 & 0 \\
+    0 & 0 & 0 & 1 \\
+    0 & -22.237 & -24.653 & 24.653 \\
+    0 & 72.173 & 9.955 & -9.955
+  \end{bmatrix}, \qquad
+  B = \begin{bmatrix} 0 \\ 0 \\ 81.273 \\ -32.820 \end{bmatrix}.
+\end{equation}
+\todo{Open-loop eigenvalues, controllability and observability ranks.}
+
+% =====================================================================
+\section{Controller Design}
+
+\subsection{Discretization}
+The controller runs at $T_s = 5$ ms and holds the voltage between updates.
+The zero-order-hold discretization is exact at the sample times:
+\begin{equation}
+  \bm{x}[k+1] = A_d \bm{x}[k] + B_d V[k], \qquad
+  A_d = e^{A T_s}, \quad B_d = \int_0^{T_s} e^{A\tau}\, d\tau \, B .
+\end{equation}
+
+\subsection{Pole placement}
+Continuous-time poles $s_i = \{-5.1, -5.2, -25.1, -25.2\}$ are mapped by
+$z_i = e^{s_i T_s}$, and $K_d$ is placed so that $\operatorname{eig}(A_d - B_d K_d) = z_i$:
+\begin{equation}
+  K_d = \begin{bmatrix} -3.061 & -44.077 & -1.743 & -5.084 \end{bmatrix}.
+\end{equation}
+\todo{Justify the pole choice; compare $K_d$ with the continuous $K$.}
+
+% =====================================================================
+\section{State Estimation}
+
+\subsection{Complementary filter}
+\begin{equation}
+  \hat\theta_{\text{cf}}[k] = \alpha \left( \hat\theta_{\text{cf}}[k-1] + \omega_{\text{gyro}} T_s \right)
+  + (1-\alpha)\, \operatorname{atan2}(a_y, a_z), \qquad \alpha = 0.988 .
+\end{equation}
+
+\subsection{Discrete Luenberger observer}
+With outputs $\bm{y} = [\,\psi,\; \theta_{\text{cf}},\; \dot\psi,\; \dot\theta\,]^\top = C\bm{x}$,
+\begin{equation}
+  C = \begin{bmatrix}
+    1 & -1 & 0 & 0 \\
+    0 & 1 & 0 & 0 \\
+    0 & 0 & 1 & -1 \\
+    0 & 0 & 0 & 1
+  \end{bmatrix},
+\end{equation}
+the predictor-form observer is
+\begin{align}
+  V[k] &= -K_d \hat{\bm{x}}[k], \\
+  \hat{\bm{x}}[k+1] &= A_d \hat{\bm{x}}[k] + B_d V[k] + L_d \left( \bm{y}[k] - C\hat{\bm{x}}[k] \right),
+\end{align}
+with $\operatorname{eig}(A_d - L_d C) = e^{s_i T_s}$ for
+$s_i = \{-125, -120, -85, -500\}$ on $(\phi, \theta, \dot\phi, \dot\theta)$.
+\todo{Explain the fast $\dot\theta$ pole (trust the gyro) and the slower
+$\dot\psi$ pole (filter encoder quantization).}
+
+% =====================================================================
+\section{Simulation}
+
+\subsection{MuJoCo setup}
+\todo{Physics timestep 1 ms, controller every 5 steps, Gaussian IMU noise,
+quantized encoders, Coulomb friction 0.1 N\,m per wheel, cylinder wheel
+collision geometry.}
+
+\subsection{Results}
+\todo{Initial-tilt recovery, steady-state behavior, voltage usage.}
+
+% \begin{figure}[h]
+%   \centering
+%   \includegraphics[width=\linewidth]{run.png}
+%   \caption{Closed-loop response: true and estimated states, motor voltage.}
+% \end{figure}
+
+\begin{table}[h]
+  \centering
+  \begin{tabular}{lccc}
+    \toprule
+    Estimator & $\theta$ peak-to-peak [rad] & $V$ std [V] & $V$ peak-to-peak [V] \\
+    \midrule
+    Complementary filter only & \todo{} & \todo{} & \todo{} \\
+    Discrete Luenberger observer & \todo{} & \todo{} & \todo{} \\
+    \bottomrule
+  \end{tabular}
+  \caption{Steady-state comparison. \todo{fill in from final runs}}
+\end{table}
+
+% =====================================================================
+\section{Discussion}
+\todo{Friction limit cycle and why an observer without friction in its model is
+biased; encoder quantization and IMU noise as the remaining excitation; effect
+of sampling.}
+
+% =====================================================================
+\section{Conclusion and Future Work}
+\todo{Summary. Future work: disturbance-state observer for friction, integral
+action on wheel position, reference tracking, hardware tests.}
+
+% =====================================================================
+% \bibliographystyle{ieeetr}
+% \bibliography{refs}
+
+\end{document}
